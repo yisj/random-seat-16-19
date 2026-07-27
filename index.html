@@ -268,6 +268,27 @@
     return !!(seats && seats.has(seat));
   }
 
+  // Soft, general fairness rule: the back row (row index 4) gets weighted
+  // against in scoring for whoever has already sat there before — not a hard
+  // ban, just a nudge so back-row time spreads out across the whole class
+  // instead of piling onto the same students repeatedly.
+  const ROW_FIVE_SEATS = new Set(GRID_LAYOUT[4]);
+  const ROW_FIVE_PENALTY_WEIGHT = 20;
+
+  function buildRowFiveCounts(history) {
+    const counts = {};
+    for (const entry of history) {
+      const seatToStudent = entry.seatToStudent;
+      for (const seatKey of Object.keys(seatToStudent)) {
+        if (!ROW_FIVE_SEATS.has(Number(seatKey))) continue;
+        const student = seatToStudent[seatKey];
+        if (!student) continue;
+        counts[student] = (counts[student] || 0) + 1;
+      }
+    }
+    return counts;
+  }
+
   function neededUnusedCount() {
     return Math.max(0, ALL_SEAT_NUMBERS.length - STUDENTS.length);
   }
@@ -352,11 +373,22 @@
     return a;
   }
 
-  // Fills manualUnused up to neededCount with randomly chosen seats from the
-  // remaining pool, so an under- (or un-) specified selection is completed
-  // automatically to match the headcount.
+  // Standing default: these back-row seats stay unused unless the headcount
+  // needs more/fewer than 4 unused seats, or the teacher manually picks others.
+  const DEFAULT_UNUSED_SEATS = [25, 26, 27, 28];
+
+  // Fills manualUnused up to neededCount, preferring the default back-row
+  // seats first (deterministic), then falling back to a random pick from
+  // whatever's left so an under- (or un-) specified selection always reaches
+  // the headcount.
   function resolveUnusedSeats(manualUnused, neededCount) {
     const resolved = new Set(manualUnused);
+    if (resolved.size < neededCount) {
+      for (const seat of DEFAULT_UNUSED_SEATS) {
+        if (resolved.size >= neededCount) break;
+        if (!resolved.has(seat)) resolved.add(seat);
+      }
+    }
     if (resolved.size < neededCount) {
       const remaining = shuffle(ALL_SEAT_NUMBERS.filter((s) => !resolved.has(s)));
       for (const seat of remaining) {
@@ -419,17 +451,29 @@
     return seatToStudent;
   }
 
-  // Runs several randomized constrained matchings and keeps the one that
-  // repeats the fewest previously-neighboring pairs (lower is better).
-  function bestConstrainedArrangement(students, seatNumbers, pairCounts, isBlocked, attempts) {
+  // Lower is better: counts repeated neighbor pairs, plus a soft penalty for
+  // seating someone in the back row (row 5) who's already sat there before.
+  function scoreArrangement(candidate, pairCounts, rowFiveCounts) {
+    let score = 0;
+    for (const [a, b] of ADJACENCY_PAIRS) {
+      score += pairCounts[pairKey(candidate[a], candidate[b])] || 0;
+    }
+    for (const seat of ROW_FIVE_SEATS) {
+      const student = candidate[seat];
+      if (student && rowFiveCounts[student]) {
+        score += ROW_FIVE_PENALTY_WEIGHT * rowFiveCounts[student];
+      }
+    }
+    return score;
+  }
+
+  // Runs several randomized constrained matchings and keeps the lowest-scoring one.
+  function bestConstrainedArrangement(students, seatNumbers, pairCounts, rowFiveCounts, isBlocked, attempts) {
     let best = null, bestScore = Infinity;
     for (let i = 0; i < attempts; i++) {
       const candidate = tryAssignWithConstraints(students, seatNumbers, isBlocked);
       if (!candidate) continue;
-      let score = 0;
-      for (const [a, b] of ADJACENCY_PAIRS) {
-        score += pairCounts[pairKey(candidate[a], candidate[b])] || 0;
-      }
+      const score = scoreArrangement(candidate, pairCounts, rowFiveCounts);
       if (score < bestScore) {
         bestScore = score;
         best = candidate;
@@ -443,16 +487,13 @@
   // matching is impossible (e.g. manually excluded seats leave no valid spot
   // for a restricted student) — ignores every constraint so a draw always
   // succeeds instead of the app breaking.
-  function generateArrangementIgnoringAllConstraints(students, seatNumbers, pairCounts, attempts = 400) {
+  function generateArrangementIgnoringAllConstraints(students, seatNumbers, pairCounts, rowFiveCounts, attempts = 400) {
     let best = null, bestScore = Infinity;
     for (let i = 0; i < attempts; i++) {
       const shuffled = shuffle(students);
       const seatToStudent = {};
       seatNumbers.forEach((seat, idx) => { seatToStudent[seat] = shuffled[idx]; });
-      let score = 0;
-      for (const [a, b] of ADJACENCY_PAIRS) {
-        score += pairCounts[pairKey(seatToStudent[a], seatToStudent[b])] || 0;
-      }
+      const score = scoreArrangement(seatToStudent, pairCounts, rowFiveCounts);
       if (score < bestScore) {
         bestScore = score;
         best = seatToStudent;
@@ -462,21 +503,33 @@
     return best;
   }
 
-  // Layered constraints, most important first:
-  //  1) seating restrictions (vision, etc.) AND no repeat seats — both honored
-  //  2) if that's impossible, keep seating restrictions but allow repeat seats
-  //  3) if even that's impossible, ignore everything so a draw still succeeds
-  function generateArrangement(students, seatNumbers, pairCounts, seatOwners, attempts = 150) {
-    const respectHistoryAndRestrictions = (seat, student) =>
-      isForbiddenSeat(seatOwners, seat, student) || isRestrictedSeat(seat, student);
-    let result = bestConstrainedArrangement(students, seatNumbers, pairCounts, respectHistoryAndRestrictions, attempts);
+  // Layered constraints, most important first, each relaxing only the least
+  // important rule from the one before so a draw always eventually succeeds:
+  //  1) seating restrictions + no repeat seats + no repeat back-row (row 5) —
+  //     all honored
+  //  2) if impossible, allow repeat seats but keep restrictions + no-repeat-row-5
+  //  3) if still impossible (e.g. everyone has already sat in row 5 once),
+  //     allow repeating row 5 too, keeping only seating restrictions
+  //  4) if even that's impossible, ignore everything so a draw still succeeds
+  // The back-row fairness penalty and neighbor-repeat penalty still factor
+  // into picking the best of several attempts within whichever layer is used.
+  function generateArrangement(students, seatNumbers, pairCounts, seatOwners, rowFiveCounts, attempts = 150) {
+    const hasSatInRowFive = (seat, student) => ROW_FIVE_SEATS.has(seat) && (rowFiveCounts[student] || 0) > 0;
+
+    const strict = (seat, student) =>
+      isForbiddenSeat(seatOwners, seat, student) || isRestrictedSeat(seat, student) || hasSatInRowFive(seat, student);
+    let result = bestConstrainedArrangement(students, seatNumbers, pairCounts, rowFiveCounts, strict, attempts);
+    if (result) return result;
+
+    const allowRepeatSeatOnly = (seat, student) => isRestrictedSeat(seat, student) || hasSatInRowFive(seat, student);
+    result = bestConstrainedArrangement(students, seatNumbers, pairCounts, rowFiveCounts, allowRepeatSeatOnly, attempts);
     if (result) return result;
 
     const respectRestrictionsOnly = (seat, student) => isRestrictedSeat(seat, student);
-    result = bestConstrainedArrangement(students, seatNumbers, pairCounts, respectRestrictionsOnly, attempts);
+    result = bestConstrainedArrangement(students, seatNumbers, pairCounts, rowFiveCounts, respectRestrictionsOnly, attempts);
     if (result) return result;
 
-    return generateArrangementIgnoringAllConstraints(students, seatNumbers, pairCounts);
+    return generateArrangementIgnoringAllConstraints(students, seatNumbers, pairCounts, rowFiveCounts);
   }
 
   // A seat's "empty" state is derived purely from whether the arrangement has
@@ -654,7 +707,7 @@
     function updateExcludeHint() {
       excludeHint.textContent = needed <= 0
         ? "제외할 자리가 없습니다 (학생 수가 좌석 수와 같거나 많습니다)."
-        : `제외 좌석 선택: ${manualUnused.size}/${needed}개 선택됨 — 나머지는 "다시 뽑기" 시 무작위로 자동 선택됩니다.`;
+        : `제외 좌석 선택: ${manualUnused.size}/${needed}개 선택됨 — 나머지는 "다시 뽑기" 시 기본적으로 맨 뒷줄(25~28번)이 자동으로 채워집니다.`;
     }
 
     function refreshMainGrid() {
@@ -854,7 +907,8 @@
       const seatPool = ALL_SEAT_NUMBERS.filter((s) => !finalUnused.has(s));
       const pairCounts = computePairCounts(history);
       const seatOwners = buildSeatOwners(history);
-      const seatToStudent = generateArrangement(STUDENTS, seatPool, pairCounts, seatOwners);
+      const rowFiveCounts = buildRowFiveCounts(history);
+      const seatToStudent = generateArrangement(STUDENTS, seatPool, pairCounts, seatOwners, rowFiveCounts);
 
       manualUnused.clear();
       excludeMode = false;
