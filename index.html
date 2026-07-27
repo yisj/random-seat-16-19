@@ -116,7 +116,18 @@
   .seat.empty .num { color: var(--empty-ink); font-size: 0.7rem; }
   .seat.editable { cursor: pointer; }
   .seat.editable:hover { border-color: var(--accent); }
-  .seat.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent) inset; }
+  select.seat-select {
+    font: inherit;
+    font-size: 0.75rem;
+    width: 100%;
+    max-width: 100%;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: var(--card);
+    color: var(--ink);
+    padding: 2px;
+  }
+  .history-mini select.seat-select { font-size: 0.65rem; padding: 1px; }
   .seat.exclude-selectable { cursor: pointer; }
   .seat.exclude-selectable:hover { border-color: var(--warn); }
   .seat.marked-exclude { border-color: var(--warn); box-shadow: 0 0 0 2px var(--warn) inset; }
@@ -133,6 +144,17 @@
   @keyframes capFlash {
     0%, 100% { background: var(--bg); }
     50% { background: rgba(224, 85, 79, 0.25); }
+  }
+  .seat.spinning { border-color: var(--accent); animation: spinPulse 0.35s ease-in-out infinite; }
+  .seat.spinning .name { color: var(--accent); }
+  @keyframes spinPulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.04); }
+  }
+  .seat.locked-in { animation: lockFlash 0.35s ease-out; }
+  @keyframes lockFlash {
+    0% { box-shadow: 0 0 0 3px var(--accent) inset; background: rgba(79, 109, 245, 0.28); }
+    100% { box-shadow: none; }
   }
   .aisle { }
 
@@ -177,12 +199,13 @@
 
   <div class="toolbar">
     <button class="primary" id="drawBtn">🎲 다시 뽑기</button>
+    <button class="primary" id="saveBtn" disabled>💾 저장</button>
     <button class="ghost" id="excludeBtn">🚫 제외 좌석 선택</button>
     <button class="ghost" id="editBtn">✏️ 편집</button>
     <span class="meta" id="lastDrawn" style="margin:0;"></span>
   </div>
   <div class="mode-hint" id="excludeHint"></div>
-  <div class="mode-hint" id="editHint">편집 모드: 자리 두 곳을 순서대로 클릭하면 학생이 서로 바뀝니다. (사용 안 함 자리와도 바꿀 수 있어요)</div>
+  <div class="mode-hint" id="editHint">편집 모드: 자리를 클릭한 뒤 목록에서 이름을 선택하면 바로 반영됩니다. 이미 다른 자리에 있던 학생을 선택하면 그 학생의 기존 자리는 자동으로 비워집니다.</div>
 
   <div class="room">
     <div class="room-header">
@@ -204,8 +227,8 @@
   const STUDENTS = [
     "신재민","이학림","박준석","김종하","최수빈","박정수","박정욱","강윤호",
     "김성윤","김원겸","이지은","양대건","방용환","김혜현","소원","홍석진",
-    "장윤석","정해원","김상훈","남창균","김관현","박규은","김민준","이은영",
-    "정원정","정슬기","함형우","김재원"
+    "정해원","김상훈","남창균","김관현","박규은","김민준","이은영",
+    "정원정","함형우","김재원"
   ];
 
   // 30 physical desks in the room; seats 29/30 sit where the door/screen leave
@@ -219,6 +242,31 @@
   ];
 
   const ALL_SEAT_NUMBERS = GRID_LAYOUT.flat();
+
+  // Per-student seating restrictions (vision, hearing, etc). Row indices are
+  // 0-based into GRID_LAYOUT, where row 0 is the front row nearest the screen.
+  const SEAT_ROW_RESTRICTIONS = {
+    "신재민": [3], // 고개가 아파서 4번째 줄에는 앉지 않음
+  };
+
+  function buildRestrictedSeats() {
+    const restricted = {};
+    for (const student of Object.keys(SEAT_ROW_RESTRICTIONS)) {
+      const seats = new Set();
+      for (const rowIdx of SEAT_ROW_RESTRICTIONS[student]) {
+        for (const seat of GRID_LAYOUT[rowIdx] || []) seats.add(seat);
+      }
+      restricted[student] = seats;
+    }
+    return restricted;
+  }
+
+  const RESTRICTED_SEATS_BY_STUDENT = buildRestrictedSeats();
+
+  function isRestrictedSeat(seat, student) {
+    const seats = RESTRICTED_SEATS_BY_STUDENT[student];
+    return !!(seats && seats.has(seat));
+  }
 
   function neededUnusedCount() {
     return Math.max(0, ALL_SEAT_NUMBERS.length - STUDENTS.length);
@@ -319,7 +367,83 @@
     return resolved;
   }
 
-  function generateArrangement(students, seatNumbers, pairCounts, attempts = 400) {
+  // Maps each seat to the set of students who have previously sat there,
+  // from saved history only (an unsaved draft doesn't count yet).
+  function buildSeatOwners(history) {
+    const owners = {};
+    for (const entry of history) {
+      const seatToStudent = entry.seatToStudent;
+      for (const seatKey of Object.keys(seatToStudent)) {
+        const student = seatToStudent[seatKey];
+        if (!student) continue;
+        const seat = Number(seatKey);
+        if (!owners[seat]) owners[seat] = new Set();
+        owners[seat].add(student);
+      }
+    }
+    return owners;
+  }
+
+  function isForbiddenSeat(seatOwners, seat, student) {
+    return !!(seatOwners[seat] && seatOwners[seat].has(student));
+  }
+
+  // Finds a perfect student<->seat matching honoring an arbitrary per-(seat,
+  // student) forbidden predicate, if one exists — via Kuhn's algorithm
+  // (augmenting paths), which is polynomial-time and won't blow up even when
+  // constraints are dense. Candidate order is shuffled so repeated calls tend
+  // to surface different valid matchings.
+  function tryAssignWithConstraints(students, seatNumbers, isBlocked) {
+    const allowedSeats = {};
+    for (const student of students) {
+      allowedSeats[student] = shuffle(seatNumbers.filter((seat) => !isBlocked(seat, student)));
+    }
+
+    const seatToStudent = {};
+
+    function augment(student, visited) {
+      for (const seat of allowedSeats[student]) {
+        if (visited.has(seat)) continue;
+        visited.add(seat);
+        if (!(seat in seatToStudent) || augment(seatToStudent[seat], visited)) {
+          seatToStudent[seat] = student;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    for (const student of shuffle(students)) {
+      if (!augment(student, new Set())) return null;
+    }
+    return seatToStudent;
+  }
+
+  // Runs several randomized constrained matchings and keeps the one that
+  // repeats the fewest previously-neighboring pairs (lower is better).
+  function bestConstrainedArrangement(students, seatNumbers, pairCounts, isBlocked, attempts) {
+    let best = null, bestScore = Infinity;
+    for (let i = 0; i < attempts; i++) {
+      const candidate = tryAssignWithConstraints(students, seatNumbers, isBlocked);
+      if (!candidate) continue;
+      let score = 0;
+      for (const [a, b] of ADJACENCY_PAIRS) {
+        score += pairCounts[pairKey(candidate[a], candidate[b])] || 0;
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        best = candidate;
+      }
+      if (bestScore === 0) break;
+    }
+    return best;
+  }
+
+  // Last-resort fallback used only when even the seating-restriction-only
+  // matching is impossible (e.g. manually excluded seats leave no valid spot
+  // for a restricted student) — ignores every constraint so a draw always
+  // succeeds instead of the app breaking.
+  function generateArrangementIgnoringAllConstraints(students, seatNumbers, pairCounts, attempts = 400) {
     let best = null, bestScore = Infinity;
     for (let i = 0; i < attempts; i++) {
       const shuffled = shuffle(students);
@@ -336,6 +460,23 @@
       if (bestScore === 0) break;
     }
     return best;
+  }
+
+  // Layered constraints, most important first:
+  //  1) seating restrictions (vision, etc.) AND no repeat seats — both honored
+  //  2) if that's impossible, keep seating restrictions but allow repeat seats
+  //  3) if even that's impossible, ignore everything so a draw still succeeds
+  function generateArrangement(students, seatNumbers, pairCounts, seatOwners, attempts = 150) {
+    const respectHistoryAndRestrictions = (seat, student) =>
+      isForbiddenSeat(seatOwners, seat, student) || isRestrictedSeat(seat, student);
+    let result = bestConstrainedArrangement(students, seatNumbers, pairCounts, respectHistoryAndRestrictions, attempts);
+    if (result) return result;
+
+    const respectRestrictionsOnly = (seat, student) => isRestrictedSeat(seat, student);
+    result = bestConstrainedArrangement(students, seatNumbers, pairCounts, respectRestrictionsOnly, attempts);
+    if (result) return result;
+
+    return generateArrangementIgnoringAllConstraints(students, seatNumbers, pairCounts);
   }
 
   // A seat's "empty" state is derived purely from whether the arrangement has
@@ -380,33 +521,71 @@
     return wrap;
   }
 
-  // Wires up click-to-swap editing on a rendered grid. Swapping (rather than
-  // free-form renaming) keeps every arrangement a valid permutation of students.
-  // Empty ("사용 안 함") seats are valid swap targets too, so a student can be
-  // moved into a currently-unused seat, leaving their old seat empty instead.
-  function attachSeatSwapEditing(gridEl, seatToStudent, isEnabled, onSwap) {
-    let selectedCell = null;
+  // Wires up click-to-assign editing on a rendered grid: clicking a seat opens
+  // a dropdown of every student (plus "사용 안 함"); picking one commits it to
+  // that seat immediately. If the picked student already occupies another seat
+  // in this same arrangement, that seat is vacated automatically so nobody
+  // ends up seated twice.
+  function attachSeatAssignEditing(gridEl, seatToStudent, isEnabled, onAssign) {
     gridEl.querySelectorAll(".seat").forEach((cell) => {
       cell.addEventListener("click", () => {
         if (!isEnabled()) return;
-        if (selectedCell === cell) {
-          selectedCell.classList.remove("selected");
-          selectedCell = null;
-          return;
+        if (cell.querySelector("select")) return;
+
+        const seat = Number(cell.dataset.seat);
+        const current = seatToStudent[seat] || "";
+        const select = document.createElement("select");
+        select.className = "seat-select";
+        const noneOption = document.createElement("option");
+        noneOption.value = "";
+        noneOption.textContent = "사용 안 함";
+        select.appendChild(noneOption);
+        for (const student of STUDENTS) {
+          const opt = document.createElement("option");
+          opt.value = student;
+          opt.textContent = student;
+          select.appendChild(opt);
         }
-        if (!selectedCell) {
-          selectedCell = cell;
-          cell.classList.add("selected");
-          return;
+        // Historical entries may reference a student no longer on the roster
+        // (e.g. withdrawn) — add their name as an extra option so opening the
+        // dropdown shows what's actually there instead of silently blanking it.
+        if (current && !STUDENTS.includes(current)) {
+          const pastOpt = document.createElement("option");
+          pastOpt.value = current;
+          pastOpt.textContent = current + " (명단에 없음)";
+          select.appendChild(pastOpt);
         }
-        const seatA = Number(selectedCell.dataset.seat);
-        const seatB = Number(cell.dataset.seat);
-        const tmp = seatToStudent[seatA];
-        seatToStudent[seatA] = seatToStudent[seatB];
-        seatToStudent[seatB] = tmp;
-        selectedCell.classList.remove("selected");
-        selectedCell = null;
-        onSwap(seatToStudent);
+        select.value = current;
+
+        cell.innerHTML = "";
+        const numEl = document.createElement("div");
+        numEl.className = "num";
+        numEl.textContent = seat;
+        cell.appendChild(numEl);
+        cell.appendChild(select);
+        select.focus();
+
+        let committed = false;
+        function commit() {
+          if (committed) return;
+          committed = true;
+          const newStudent = select.value || null;
+          if (newStudent) {
+            for (const otherSeat of Object.keys(seatToStudent)) {
+              if (Number(otherSeat) !== seat && seatToStudent[otherSeat] === newStudent) {
+                delete seatToStudent[otherSeat];
+              }
+            }
+            seatToStudent[seat] = newStudent;
+          } else {
+            delete seatToStudent[seat];
+          }
+          onAssign(seatToStudent);
+        }
+
+        select.addEventListener("click", (e) => e.stopPropagation());
+        select.addEventListener("change", commit);
+        select.addEventListener("blur", commit);
       });
     });
   }
@@ -458,6 +637,7 @@
     const gridEl = document.getElementById("grid");
     const placeholderEl = document.getElementById("placeholder");
     const drawBtn = document.getElementById("drawBtn");
+    const saveBtn = document.getElementById("saveBtn");
     const editBtn = document.getElementById("editBtn");
     const excludeBtn = document.getElementById("excludeBtn");
     const editHint = document.getElementById("editHint");
@@ -466,6 +646,7 @@
     let mainEditMode = false;
     let excludeMode = false;
     let currentEntry = null;
+    let drawing = false;
     const manualUnused = new Set();
 
     excludeBtn.disabled = needed <= 0;
@@ -477,7 +658,6 @@
     }
 
     function refreshMainGrid() {
-      currentEntry = history.length ? history[history.length - 1] : null;
       placeholderEl.style.display = currentEntry ? "none" : "block";
       placeholderEl.textContent = currentEntry ? "" : "\"다시 뽑기\" 버튼을 눌러 자리를 배정하세요. 제외할 자리를 먼저 선택해 둘 수도 있습니다.";
 
@@ -490,8 +670,9 @@
       });
 
       if (mainEditMode && currentEntry) {
-        attachSeatSwapEditing(gridEl, currentEntry.seatToStudent, () => mainEditMode, async (updated) => {
+        attachSeatAssignEditing(gridEl, currentEntry.seatToStudent, () => mainEditMode, async (updated) => {
           refreshMainGrid();
+          if (currentEntry.id == null) return; // 아직 저장 전 배치 — 화면 상태만 갱신
           try {
             await updateEntry(currentEntry.id, updated);
             hideServerError();
@@ -506,7 +687,59 @@
         refreshMainGrid();
       });
 
-      editBtn.disabled = !currentEntry;
+      editBtn.disabled = !currentEntry || drawing;
+      saveBtn.disabled = !currentEntry || currentEntry.id != null || drawing;
+    }
+
+    // Slot-machine style reveal: every seat in the pool spins through random
+    // names, then locks onto its real assignment one by one at a staggered
+    // random moment, for suspense. Seats left unused just go empty right away.
+    function animateDraw(seatToStudent, seatPool, onDone) {
+      const seatEls = new Map();
+      gridEl.querySelectorAll(".seat").forEach((cell) => {
+        seatEls.set(Number(cell.dataset.seat), cell);
+      });
+
+      const spinNames = STUDENTS.length ? STUDENTS : ["?"];
+      const spinDuration = 1600;
+      const minLock = 500;
+      const settleBuffer = 300;
+      let timersLeft = 0;
+
+      ALL_SEAT_NUMBERS.forEach((seat) => {
+        const cell = seatEls.get(seat);
+        if (!cell) return;
+
+        if (!seatPool.includes(seat)) {
+          cell.className = "seat empty";
+          cell.innerHTML = `<div class="num">사용 안 함</div>`;
+          return;
+        }
+
+        cell.className = "seat spinning";
+        cell.innerHTML = `<div class="num">${seat}</div><div class="name"></div>`;
+        const nameEl = cell.querySelector(".name");
+
+        const spinTimer = setInterval(() => {
+          nameEl.textContent = spinNames[Math.floor(Math.random() * spinNames.length)];
+        }, 60);
+
+        timersLeft++;
+        const lockDelay = minLock + Math.random() * (spinDuration - minLock);
+        setTimeout(() => {
+          clearInterval(spinTimer);
+          nameEl.textContent = seatToStudent[seat];
+          cell.classList.remove("spinning");
+          cell.classList.add("locked-in");
+          setTimeout(() => cell.classList.remove("locked-in"), 350);
+          timersLeft--;
+          if (timersLeft === 0) {
+            setTimeout(onDone, settleBuffer);
+          }
+        }, lockDelay);
+      });
+
+      if (timersLeft === 0) onDone();
     }
 
     function renderHistory() {
@@ -545,7 +778,7 @@
         function repaintMiniGrid() {
           renderSeatRows(miniGrid, entry.seatToStudent, "-");
           miniGrid.querySelectorAll(".seat").forEach((c) => c.classList.toggle("editable", entryEditing));
-          attachSeatSwapEditing(miniGrid, entry.seatToStudent, () => entryEditing, async (updated) => {
+          attachSeatAssignEditing(miniGrid, entry.seatToStudent, () => entryEditing, async (updated) => {
             repaintMiniGrid();
             try {
               await updateEntry(entry.id, updated);
@@ -564,9 +797,7 @@
           entryEditing = !entryEditing;
           entryEditBtn.textContent = entryEditing ? "완료" : "✏️ 수정";
           miniGrid.querySelectorAll(".seat").forEach((c) => c.classList.toggle("editable", entryEditing));
-          if (!entryEditing) {
-            miniGrid.querySelectorAll(".seat.selected").forEach((c) => c.classList.remove("selected"));
-          }
+          if (!entryEditing) repaintMiniGrid();
         });
 
         entryDeleteBtn.addEventListener("click", async () => {
@@ -574,6 +805,9 @@
           try {
             await deleteEntry(entry.id);
             history = history.filter((e) => e.id !== entry.id);
+            if (currentEntry && currentEntry.id === entry.id) {
+              currentEntry = history.length ? history[history.length - 1] : null;
+            }
             refreshMainGrid();
             renderHistory();
             renderLastDrawn();
@@ -589,11 +823,12 @@
 
     function renderLastDrawn() {
       const el = document.getElementById("lastDrawn");
-      if (history.length === 0) {
+      if (!currentEntry) {
         el.textContent = "";
         return;
       }
-      el.textContent = "마지막 배치: " + formatWhen(history[history.length - 1].ts);
+      const label = currentEntry.id == null ? "임시 배치 (미저장): " : "마지막 배치: ";
+      el.textContent = label + formatWhen(currentEntry.ts);
     }
 
     try {
@@ -607,34 +842,59 @@
       return;
     }
 
+    currentEntry = history.length ? history[history.length - 1] : null;
     updateExcludeHint();
     refreshMainGrid();
     renderHistory();
     renderLastDrawn();
 
-    drawBtn.addEventListener("click", async () => {
+    drawBtn.addEventListener("click", () => {
+      if (drawing) return;
+      const finalUnused = resolveUnusedSeats(manualUnused, needed);
+      const seatPool = ALL_SEAT_NUMBERS.filter((s) => !finalUnused.has(s));
+      const pairCounts = computePairCounts(history);
+      const seatOwners = buildSeatOwners(history);
+      const seatToStudent = generateArrangement(STUDENTS, seatPool, pairCounts, seatOwners);
+
+      manualUnused.clear();
+      excludeMode = false;
+      excludeBtn.textContent = "🚫 제외 좌석 선택";
+      excludeBtn.classList.remove("primary");
+      excludeHint.classList.remove("show");
+      updateExcludeHint();
+      hideServerError();
+
+      drawing = true;
+      placeholderEl.style.display = "none";
       drawBtn.disabled = true;
+      excludeBtn.disabled = true;
+      editBtn.disabled = true;
+      saveBtn.disabled = true;
+
+      animateDraw(seatToStudent, seatPool, () => {
+        currentEntry = { id: null, ts: Date.now(), seatToStudent };
+        drawing = false;
+        drawBtn.disabled = false;
+        excludeBtn.disabled = needed <= 0;
+        refreshMainGrid();
+        renderLastDrawn();
+      });
+    });
+
+    saveBtn.addEventListener("click", async () => {
+      if (!currentEntry || currentEntry.id != null) return;
+      saveBtn.disabled = true;
       try {
-        const finalUnused = resolveUnusedSeats(manualUnused, needed);
-        const seatPool = ALL_SEAT_NUMBERS.filter((s) => !finalUnused.has(s));
-        const pairCounts = computePairCounts(history);
-        const seatToStudent = generateArrangement(STUDENTS, seatPool, pairCounts);
-        const saved = await saveEntry({ ts: Date.now(), seatToStudent });
+        const saved = await saveEntry({ ts: currentEntry.ts, seatToStudent: currentEntry.seatToStudent });
+        currentEntry = saved;
         history.push(saved);
-        manualUnused.clear();
-        excludeMode = false;
-        excludeBtn.textContent = "🚫 제외 좌석 선택";
-        excludeBtn.classList.remove("primary");
-        excludeHint.classList.remove("show");
-        updateExcludeHint();
         refreshMainGrid();
         renderHistory();
         renderLastDrawn();
         hideServerError();
       } catch (err) {
         showServerError(err);
-      } finally {
-        drawBtn.disabled = false;
+        refreshMainGrid();
       }
     });
 
