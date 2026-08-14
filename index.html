@@ -16,6 +16,7 @@
     --empty-bg: #eceef1;
     --empty-ink: #b2b8c2;
     --warn: #e0554f;
+    --pin: #b8791b;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -29,6 +30,7 @@
       --empty-bg: #2a2d35;
       --empty-ink: #565c68;
       --warn: #ec6f69;
+      --pin: #e0a44f;
     }
   }
   * { box-sizing: border-box; }
@@ -70,8 +72,18 @@
     margin-bottom: 12px;
   }
   .mode-hint.show { display: block; }
+  .mode-hint button { margin-left: 6px; }
   #editHint { color: var(--accent); }
   #excludeHint { color: var(--warn); }
+  #pinHint { color: var(--pin); }
+
+  .draw-notice {
+    display: none;
+    font-size: 0.8rem;
+    color: var(--warn);
+    margin-bottom: 12px;
+  }
+  .draw-notice.show { display: block; }
 
   .room {
     background: var(--card);
@@ -140,6 +152,21 @@
     font-weight: 700;
     color: var(--warn);
   }
+  .seat.pin-selectable { cursor: pointer; }
+  .seat.pin-selectable:hover { border-color: var(--pin); }
+  .seat.pinned { border-color: var(--pin); box-shadow: 0 0 0 2px var(--pin) inset; }
+  .seat.pinned::after {
+    content: "지정";
+    position: absolute;
+    top: 2px;
+    right: 4px;
+    font-size: 0.6rem;
+    font-weight: 700;
+    color: var(--pin);
+  }
+  /* 지금 앉아 있는 학생과 지정된 학생이 다를 때만 이름까지 밝혀준다. */
+  .seat.pinned[data-pin]::after { content: "지정 " attr(data-pin); }
+  .seat.pin-preview .name { color: var(--pin); opacity: 0.75; }
   .seat.cap-flash { animation: capFlash 0.3s; }
   @keyframes capFlash {
     0%, 100% { background: var(--bg); }
@@ -200,12 +227,18 @@
   <div class="toolbar">
     <button class="primary" id="drawBtn">🎲 다시 뽑기</button>
     <button class="primary" id="saveBtn" disabled>💾 저장</button>
+    <button class="ghost" id="pinBtn">📌 지정석 지정</button>
     <button class="ghost" id="excludeBtn">🚫 제외 좌석 선택</button>
     <button class="ghost" id="editBtn">✏️ 편집</button>
     <span class="meta" id="lastDrawn" style="margin:0;"></span>
   </div>
+  <div class="mode-hint" id="pinHint">
+    <span id="pinHintText"></span>
+    <button class="ghost small" id="pinClearBtn">모두 해제</button>
+  </div>
   <div class="mode-hint" id="excludeHint"></div>
   <div class="mode-hint" id="editHint">편집 모드: 자리를 클릭한 뒤 목록에서 이름을 선택하면 바로 반영됩니다. 이미 다른 자리에 있던 학생을 선택하면 그 학생의 기존 자리는 자동으로 비워집니다.</div>
+  <div class="draw-notice" id="drawNotice"></div>
 
   <div class="room">
     <div class="room-header">
@@ -228,7 +261,7 @@
     "신재민","이학림","박준석","김종하","최수빈","박정수","박정욱","강윤호",
     "김성윤","김원겸","이지은","양대건","방용환","김혜현","소원","홍석진",
     "정해원","김상훈","남창균","김관현","박규은","김민준","이은영",
-    "정원정","함형우","김재원"
+    "정원정","함형우","김재원","김도성","오주호"
   ];
 
   // 30 physical desks in the room; seats 29/30 sit where the door/screen leave
@@ -243,10 +276,11 @@
 
   const ALL_SEAT_NUMBERS = GRID_LAYOUT.flat();
 
-  // Per-student seating restrictions (vision, hearing, etc). Row indices are
-  // 0-based into GRID_LAYOUT, where row 0 is the front row nearest the screen.
+  // Per-student seating restrictions (vision, hearing, personal preference).
+  // Row indices are 0-based into GRID_LAYOUT, where row 0 is the front row
+  // nearest the screen.
   const SEAT_ROW_RESTRICTIONS = {
-    "신재민": [3], // 고개가 아파서 4번째 줄에는 앉지 않음
+    "신재민": [3], // 본인 희망으로 4번째 줄에는 앉지 않음
   };
 
   function buildRestrictedSeats() {
@@ -266,27 +300,6 @@
   function isRestrictedSeat(seat, student) {
     const seats = RESTRICTED_SEATS_BY_STUDENT[student];
     return !!(seats && seats.has(seat));
-  }
-
-  // Soft, general fairness rule: the back row (row index 4) gets weighted
-  // against in scoring for whoever has already sat there before — not a hard
-  // ban, just a nudge so back-row time spreads out across the whole class
-  // instead of piling onto the same students repeatedly.
-  const ROW_FIVE_SEATS = new Set(GRID_LAYOUT[4]);
-  const ROW_FIVE_PENALTY_WEIGHT = 20;
-
-  function buildRowFiveCounts(history) {
-    const counts = {};
-    for (const entry of history) {
-      const seatToStudent = entry.seatToStudent;
-      for (const seatKey of Object.keys(seatToStudent)) {
-        if (!ROW_FIVE_SEATS.has(Number(seatKey))) continue;
-        const student = seatToStudent[seatKey];
-        if (!student) continue;
-        counts[student] = (counts[student] || 0) + 1;
-      }
-    }
-    return counts;
   }
 
   function neededUnusedCount() {
@@ -380,17 +393,18 @@
   // Fills manualUnused up to neededCount, preferring the default back-row
   // seats first (deterministic), then falling back to a random pick from
   // whatever's left so an under- (or un-) specified selection always reaches
-  // the headcount.
-  function resolveUnusedSeats(manualUnused, neededCount) {
-    const resolved = new Set(manualUnused);
+  // the headcount. Reserved seats are never left unused — somebody is waiting
+  // for each of them.
+  function resolveUnusedSeats(manualUnused, neededCount, pinnedSeats) {
+    const resolved = new Set([...manualUnused].filter((s) => !pinnedSeats.has(s)));
     if (resolved.size < neededCount) {
       for (const seat of DEFAULT_UNUSED_SEATS) {
         if (resolved.size >= neededCount) break;
-        if (!resolved.has(seat)) resolved.add(seat);
+        if (!resolved.has(seat) && !pinnedSeats.has(seat)) resolved.add(seat);
       }
     }
     if (resolved.size < neededCount) {
-      const remaining = shuffle(ALL_SEAT_NUMBERS.filter((s) => !resolved.has(s)));
+      const remaining = shuffle(ALL_SEAT_NUMBERS.filter((s) => !resolved.has(s) && !pinnedSeats.has(s)));
       for (const seat of remaining) {
         if (resolved.size >= neededCount) break;
         resolved.add(seat);
@@ -424,8 +438,10 @@
   // student) forbidden predicate, if one exists — via Kuhn's algorithm
   // (augmenting paths), which is polynomial-time and won't blow up even when
   // constraints are dense. Candidate order is shuffled so repeated calls tend
-  // to surface different valid matchings.
-  function tryAssignWithConstraints(students, seatNumbers, isBlocked) {
+  // to surface different valid matchings. Reserved seats (지정석) never enter
+  // the matching — the caller passes them in as `fixed` and they're merged
+  // into the result untouched, so scoring still sees who sits next to whom.
+  function tryAssignWithConstraints(students, seatNumbers, isBlocked, fixed) {
     const allowedSeats = {};
     for (const student of students) {
       allowedSeats[student] = shuffle(seatNumbers.filter((seat) => !isBlocked(seat, student)));
@@ -448,32 +464,26 @@
     for (const student of shuffle(students)) {
       if (!augment(student, new Set())) return null;
     }
-    return seatToStudent;
+    return { ...fixed, ...seatToStudent };
   }
 
-  // Lower is better: counts repeated neighbor pairs, plus a soft penalty for
-  // seating someone in the back row (row 5) who's already sat there before.
-  function scoreArrangement(candidate, pairCounts, rowFiveCounts) {
+  // Lower is better: counts how many neighbor pairs have already sat next to
+  // each other before, so draws tend to mix the class up.
+  function scoreArrangement(candidate, pairCounts) {
     let score = 0;
     for (const [a, b] of ADJACENCY_PAIRS) {
       score += pairCounts[pairKey(candidate[a], candidate[b])] || 0;
-    }
-    for (const seat of ROW_FIVE_SEATS) {
-      const student = candidate[seat];
-      if (student && rowFiveCounts[student]) {
-        score += ROW_FIVE_PENALTY_WEIGHT * rowFiveCounts[student];
-      }
     }
     return score;
   }
 
   // Runs several randomized constrained matchings and keeps the lowest-scoring one.
-  function bestConstrainedArrangement(students, seatNumbers, pairCounts, rowFiveCounts, isBlocked, attempts) {
+  function bestConstrainedArrangement(students, seatNumbers, pairCounts, isBlocked, fixed, attempts) {
     let best = null, bestScore = Infinity;
     for (let i = 0; i < attempts; i++) {
-      const candidate = tryAssignWithConstraints(students, seatNumbers, isBlocked);
+      const candidate = tryAssignWithConstraints(students, seatNumbers, isBlocked, fixed);
       if (!candidate) continue;
-      const score = scoreArrangement(candidate, pairCounts, rowFiveCounts);
+      const score = scoreArrangement(candidate, pairCounts);
       if (score < bestScore) {
         bestScore = score;
         best = candidate;
@@ -487,13 +497,13 @@
   // matching is impossible (e.g. manually excluded seats leave no valid spot
   // for a restricted student) — ignores every constraint so a draw always
   // succeeds instead of the app breaking.
-  function generateArrangementIgnoringAllConstraints(students, seatNumbers, pairCounts, rowFiveCounts, attempts = 400) {
+  function generateArrangementIgnoringAllConstraints(students, seatNumbers, pairCounts, fixed, attempts = 400) {
     let best = null, bestScore = Infinity;
     for (let i = 0; i < attempts; i++) {
       const shuffled = shuffle(students);
-      const seatToStudent = {};
+      const seatToStudent = { ...fixed };
       seatNumbers.forEach((seat, idx) => { seatToStudent[seat] = shuffled[idx]; });
-      const score = scoreArrangement(seatToStudent, pairCounts, rowFiveCounts);
+      const score = scoreArrangement(seatToStudent, pairCounts);
       if (score < bestScore) {
         bestScore = score;
         best = seatToStudent;
@@ -505,31 +515,41 @@
 
   // Layered constraints, most important first, each relaxing only the least
   // important rule from the one before so a draw always eventually succeeds:
-  //  1) seating restrictions + no repeat seats + no repeat back-row (row 5) —
-  //     all honored
-  //  2) if impossible, allow repeat seats but keep restrictions + no-repeat-row-5
-  //  3) if still impossible (e.g. everyone has already sat in row 5 once),
-  //     allow repeating row 5 too, keeping only seating restrictions
-  //  4) if even that's impossible, ignore everything so a draw still succeeds
-  // The back-row fairness penalty and neighbor-repeat penalty still factor
-  // into picking the best of several attempts within whichever layer is used.
-  function generateArrangement(students, seatNumbers, pairCounts, seatOwners, rowFiveCounts, attempts = 150) {
-    const hasSatInRowFive = (seat, student) => ROW_FIVE_SEATS.has(seat) && (rowFiveCounts[student] || 0) > 0;
+  //  1) seating restrictions + nobody sits in a seat they've had before
+  //  2) if impossible, allow repeat seats but keep seating restrictions
+  //  3) if even that's impossible, ignore everything so a draw still succeeds
+  // Layer 1 is the one that normally runs; the drop to layer 2 is reported to
+  // the teacher rather than happening silently. Reserved seats (지정석) sit
+  // outside the layering entirely — an explicit choice always wins, including
+  // over the no-repeat rule. The neighbor-repeat penalty picks the best of
+  // several attempts within whichever layer ends up being used.
+  function generateArrangement(students, seatNumbers, pairCounts, seatOwners, fixed = {}, attempts = 150) {
+    const fixedSeats = new Set(Object.keys(fixed).map(Number));
+    const fixedStudents = new Set(Object.values(fixed));
+    const freeStudents = students.filter((s) => !fixedStudents.has(s));
+    const freeSeats = seatNumbers.filter((seat) => !fixedSeats.has(seat));
 
     const strict = (seat, student) =>
-      isForbiddenSeat(seatOwners, seat, student) || isRestrictedSeat(seat, student) || hasSatInRowFive(seat, student);
-    let result = bestConstrainedArrangement(students, seatNumbers, pairCounts, rowFiveCounts, strict, attempts);
+      isForbiddenSeat(seatOwners, seat, student) || isRestrictedSeat(seat, student);
+    let result = bestConstrainedArrangement(freeStudents, freeSeats, pairCounts, strict, fixed, attempts);
     if (result) return result;
 
-    const allowRepeatSeatOnly = (seat, student) => isRestrictedSeat(seat, student) || hasSatInRowFive(seat, student);
-    result = bestConstrainedArrangement(students, seatNumbers, pairCounts, rowFiveCounts, allowRepeatSeatOnly, attempts);
+    result = bestConstrainedArrangement(freeStudents, freeSeats, pairCounts, isRestrictedSeat, fixed, attempts);
     if (result) return result;
 
-    const respectRestrictionsOnly = (seat, student) => isRestrictedSeat(seat, student);
-    result = bestConstrainedArrangement(students, seatNumbers, pairCounts, rowFiveCounts, respectRestrictionsOnly, attempts);
-    if (result) return result;
+    return generateArrangementIgnoringAllConstraints(freeStudents, freeSeats, pairCounts, fixed);
+  }
 
-    return generateArrangementIgnoringAllConstraints(students, seatNumbers, pairCounts, rowFiveCounts);
+  // How many students landed on a seat they've sat in before — always 0 while
+  // layer 1 holds. Reserved seats are excluded: the teacher put them there.
+  function countRepeatedSeats(seatToStudent, seatOwners, pinnedSeats) {
+    let repeats = 0;
+    for (const seatKey of Object.keys(seatToStudent)) {
+      const seat = Number(seatKey);
+      if (pinnedSeats.has(seat)) continue;
+      if (isForbiddenSeat(seatOwners, seat, seatToStudent[seatKey])) repeats++;
+    }
+    return repeats;
   }
 
   // A seat's "empty" state is derived purely from whether the arrangement has
@@ -574,6 +594,54 @@
     return wrap;
   }
 
+  // Swaps a seat cell for a dropdown of every student and calls onCommit with
+  // the chosen name (or null for the "none" option) exactly once, on change or
+  // blur. Shared by seat editing and seat reservation, which differ only in
+  // what they do with the answer. `note` can add a suffix to a name to flag it.
+  function openSeatNamePicker(cell, seat, current, noneLabel, note, onCommit) {
+    const select = document.createElement("select");
+    select.className = "seat-select";
+    const noneOption = document.createElement("option");
+    noneOption.value = "";
+    noneOption.textContent = noneLabel;
+    select.appendChild(noneOption);
+    for (const student of STUDENTS) {
+      const opt = document.createElement("option");
+      opt.value = student;
+      opt.textContent = student + (note ? note(student) : "");
+      select.appendChild(opt);
+    }
+    // Historical entries may reference a student no longer on the roster
+    // (e.g. withdrawn) — add their name as an extra option so opening the
+    // dropdown shows what's actually there instead of silently blanking it.
+    if (current && !STUDENTS.includes(current)) {
+      const pastOpt = document.createElement("option");
+      pastOpt.value = current;
+      pastOpt.textContent = current + " (명단에 없음)";
+      select.appendChild(pastOpt);
+    }
+    select.value = current;
+
+    cell.innerHTML = "";
+    const numEl = document.createElement("div");
+    numEl.className = "num";
+    numEl.textContent = seat;
+    cell.appendChild(numEl);
+    cell.appendChild(select);
+    select.focus();
+
+    let committed = false;
+    function commit() {
+      if (committed) return;
+      committed = true;
+      onCommit(select.value || null);
+    }
+
+    select.addEventListener("click", (e) => e.stopPropagation());
+    select.addEventListener("change", commit);
+    select.addEventListener("blur", commit);
+  }
+
   // Wires up click-to-assign editing on a rendered grid: clicking a seat opens
   // a dropdown of every student (plus "사용 안 함"); picking one commits it to
   // that seat immediately. If the picked student already occupies another seat
@@ -586,43 +654,7 @@
         if (cell.querySelector("select")) return;
 
         const seat = Number(cell.dataset.seat);
-        const current = seatToStudent[seat] || "";
-        const select = document.createElement("select");
-        select.className = "seat-select";
-        const noneOption = document.createElement("option");
-        noneOption.value = "";
-        noneOption.textContent = "사용 안 함";
-        select.appendChild(noneOption);
-        for (const student of STUDENTS) {
-          const opt = document.createElement("option");
-          opt.value = student;
-          opt.textContent = student;
-          select.appendChild(opt);
-        }
-        // Historical entries may reference a student no longer on the roster
-        // (e.g. withdrawn) — add their name as an extra option so opening the
-        // dropdown shows what's actually there instead of silently blanking it.
-        if (current && !STUDENTS.includes(current)) {
-          const pastOpt = document.createElement("option");
-          pastOpt.value = current;
-          pastOpt.textContent = current + " (명단에 없음)";
-          select.appendChild(pastOpt);
-        }
-        select.value = current;
-
-        cell.innerHTML = "";
-        const numEl = document.createElement("div");
-        numEl.className = "num";
-        numEl.textContent = seat;
-        cell.appendChild(numEl);
-        cell.appendChild(select);
-        select.focus();
-
-        let committed = false;
-        function commit() {
-          if (committed) return;
-          committed = true;
-          const newStudent = select.value || null;
+        openSeatNamePicker(cell, seat, seatToStudent[seat] || "", "사용 안 함", null, (newStudent) => {
           if (newStudent) {
             for (const otherSeat of Object.keys(seatToStudent)) {
               if (Number(otherSeat) !== seat && seatToStudent[otherSeat] === newStudent) {
@@ -634,19 +666,66 @@
             delete seatToStudent[seat];
           }
           onAssign(seatToStudent);
-        }
-
-        select.addEventListener("click", (e) => e.stopPropagation());
-        select.addEventListener("change", commit);
-        select.addEventListener("blur", commit);
+        });
       });
+    });
+  }
+
+  // Wires up click-to-reserve on a rendered grid: clicking a seat opens a
+  // dropdown of every student and picking one nails that student to that seat
+  // for every following draw, until it's released. A student can hold only one
+  // reservation, so reserving them elsewhere frees their previous seat.
+  // Names that have already used the seat are flagged in the dropdown — a
+  // reservation overrides the no-repeat rule, so that should be deliberate.
+  function attachPinSelection(gridEl, pins, seatOwners, isEnabled, onPin) {
+    gridEl.querySelectorAll(".seat").forEach((cell) => {
+      cell.addEventListener("click", () => {
+        if (!isEnabled()) return;
+        if (cell.querySelector("select")) return;
+
+        const seat = Number(cell.dataset.seat);
+        const note = (student) => (isForbiddenSeat(seatOwners, seat, student) ? " (이미 앉았던 자리)" : "");
+        openSeatNamePicker(cell, seat, pins.get(seat) || "", "지정 안 함", note, (student) => {
+          if (student) {
+            for (const [otherSeat, otherStudent] of [...pins]) {
+              if (otherSeat !== seat && otherStudent === student) pins.delete(otherSeat);
+            }
+            pins.set(seat, student);
+          } else {
+            pins.delete(seat);
+          }
+          onPin(seat, student);
+        });
+      });
+    });
+  }
+
+  // Marks reserved seats on a rendered grid. A reservation only takes effect on
+  // the next draw, so it never rewrites who's shown as sitting there — instead,
+  // an empty reserved seat previews the name waiting for it, and a reserved
+  // seat somebody else currently occupies spells the reserved name out in its
+  // badge. Either way the reservation is visible before anything is drawn.
+  function decoratePins(gridEl, pins, seatToStudent) {
+    gridEl.querySelectorAll(".seat").forEach((cell) => {
+      const seat = Number(cell.dataset.seat);
+      const student = pins.get(seat);
+      if (!student) return;
+      const seated = seatToStudent[seat];
+      if (!seated) {
+        cell.className = "seat pinned pin-preview";
+        cell.innerHTML = `<div class="num">${seat}</div><div class="name">${student}</div>`;
+      } else {
+        cell.classList.add("pinned");
+        if (seated !== student) cell.dataset.pin = student;
+      }
     });
   }
 
   // Wires up click-to-toggle "leave this seat unused for the next draw"
   // selection, capped at neededCount so there's always exactly enough seats
-  // left over for every student.
-  function attachExcludeSelection(gridEl, isEnabled, manualUnused, neededCount, onChange) {
+  // left over for every student. Reserved seats can't be excluded — somebody
+  // is already assigned to them.
+  function attachExcludeSelection(gridEl, isEnabled, manualUnused, neededCount, isPinned, onChange) {
     gridEl.querySelectorAll(".seat").forEach((cell) => {
       cell.addEventListener("click", () => {
         if (!isEnabled()) return;
@@ -654,7 +733,7 @@
         if (manualUnused.has(seat)) {
           manualUnused.delete(seat);
         } else {
-          if (neededCount <= 0 || manualUnused.size >= neededCount) {
+          if (neededCount <= 0 || manualUnused.size >= neededCount || isPinned(seat)) {
             cell.classList.add("cap-flash");
             setTimeout(() => cell.classList.remove("cap-flash"), 300);
             return;
@@ -693,41 +772,90 @@
     const saveBtn = document.getElementById("saveBtn");
     const editBtn = document.getElementById("editBtn");
     const excludeBtn = document.getElementById("excludeBtn");
+    const pinBtn = document.getElementById("pinBtn");
     const editHint = document.getElementById("editHint");
     const excludeHint = document.getElementById("excludeHint");
+    const pinHint = document.getElementById("pinHint");
+    const pinHintText = document.getElementById("pinHintText");
+    const pinClearBtn = document.getElementById("pinClearBtn");
+    const drawNotice = document.getElementById("drawNotice");
     let history = [];
-    let mainEditMode = false;
-    let excludeMode = false;
+    let seatOwners = {};
     let currentEntry = null;
     let drawing = false;
     const manualUnused = new Set();
+    // seat -> student, held for the whole session so repeated draws keep the
+    // same reserved seats. Cleared only from the UI.
+    const pins = new Map();
+
+    // The three click-modes are mutually exclusive: turning one on turns the
+    // others off, and each button shows its "exit" label while active.
+    const MODES = {
+      edit: { btn: editBtn, hint: editHint, onLabel: "편집 종료", offLabel: "✏️ 편집" },
+      exclude: { btn: excludeBtn, hint: excludeHint, onLabel: "선택 종료", offLabel: "🚫 제외 좌석 선택" },
+      pin: { btn: pinBtn, hint: pinHint, onLabel: "지정 종료", offLabel: "📌 지정석 지정" },
+    };
+    let activeMode = null;
+
+    function setMode(mode) {
+      activeMode = mode;
+      for (const name of Object.keys(MODES)) {
+        const { btn, hint, onLabel, offLabel } = MODES[name];
+        const on = activeMode === name;
+        btn.textContent = on ? onLabel : offLabel;
+        btn.classList.toggle("primary", on);
+        hint.classList.toggle("show", on);
+      }
+      refreshMainGrid();
+    }
 
     excludeBtn.disabled = needed <= 0;
 
     function updateExcludeHint() {
       excludeHint.textContent = needed <= 0
         ? "제외할 자리가 없습니다 (학생 수가 좌석 수와 같거나 많습니다)."
-        : `제외 좌석 선택: ${manualUnused.size}/${needed}개 선택됨 — 나머지는 "다시 뽑기" 시 기본적으로 맨 뒷줄(25~28번)이 자동으로 채워집니다.`;
+        : `제외 좌석 선택: ${manualUnused.size}/${needed}개 선택됨 — 나머지는 "다시 뽑기" 시 기본적으로 맨 뒷줄(25~28번)이 자동으로 채워집니다. 지정석은 제외할 수 없습니다.`;
+    }
+
+    function updatePinHint() {
+      pinHintText.textContent = pins.size
+        ? `지정석 ${pins.size}명 지정됨 — 자리를 클릭해 바꾸거나 "지정 안 함"으로 해제하세요. 지정은 다시 뽑아도 유지됩니다.`
+        : "지정석 지정: 자리를 클릭해 학생을 고르면 그 학생은 다음 뽑기부터 항상 그 자리에 앉습니다.";
+      pinClearBtn.style.display = pins.size ? "" : "none";
+    }
+
+    // Reservations for students who are no longer on the roster would throw the
+    // student/seat counts off, so they never reach the draw.
+    function activePins() {
+      const fixed = {};
+      for (const [seat, student] of pins) {
+        if (STUDENTS.includes(student)) fixed[seat] = student;
+      }
+      return fixed;
     }
 
     function refreshMainGrid() {
+      const shown = currentEntry ? currentEntry.seatToStudent : {};
       placeholderEl.style.display = currentEntry ? "none" : "block";
-      placeholderEl.textContent = currentEntry ? "" : "\"다시 뽑기\" 버튼을 눌러 자리를 배정하세요. 제외할 자리를 먼저 선택해 둘 수도 있습니다.";
+      placeholderEl.textContent = currentEntry ? "" : "\"다시 뽑기\" 버튼을 눌러 자리를 배정하세요. 제외할 자리나 지정석을 먼저 정해 둘 수도 있습니다.";
 
-      renderGrid(gridEl, currentEntry ? currentEntry.seatToStudent : {});
+      renderGrid(gridEl, shown);
+      decoratePins(gridEl, pins, shown);
       gridEl.querySelectorAll(".seat").forEach((c) => {
         const seat = Number(c.dataset.seat);
-        c.classList.toggle("editable", mainEditMode);
-        c.classList.toggle("exclude-selectable", excludeMode);
+        c.classList.toggle("editable", activeMode === "edit");
+        c.classList.toggle("exclude-selectable", activeMode === "exclude");
+        c.classList.toggle("pin-selectable", activeMode === "pin");
         c.classList.toggle("marked-exclude", manualUnused.has(seat));
       });
 
-      if (mainEditMode && currentEntry) {
-        attachSeatAssignEditing(gridEl, currentEntry.seatToStudent, () => mainEditMode, async (updated) => {
+      if (activeMode === "edit" && currentEntry) {
+        attachSeatAssignEditing(gridEl, currentEntry.seatToStudent, () => activeMode === "edit", async (updated) => {
           refreshMainGrid();
           if (currentEntry.id == null) return; // 아직 저장 전 배치 — 화면 상태만 갱신
           try {
             await updateEntry(currentEntry.id, updated);
+            seatOwners = buildSeatOwners(history);
             hideServerError();
           } catch (err) {
             showServerError(err);
@@ -735,7 +863,14 @@
         });
       }
 
-      attachExcludeSelection(gridEl, () => excludeMode, manualUnused, needed, () => {
+      attachExcludeSelection(gridEl, () => activeMode === "exclude", manualUnused, needed, (seat) => pins.has(seat), () => {
+        updateExcludeHint();
+        refreshMainGrid();
+      });
+
+      attachPinSelection(gridEl, pins, seatOwners, () => activeMode === "pin", (seat, student) => {
+        if (student) manualUnused.delete(seat); // 지정석은 비워둘 수 없다
+        updatePinHint();
         updateExcludeHint();
         refreshMainGrid();
       });
@@ -746,14 +881,18 @@
 
     // Slot-machine style reveal: every seat in the pool spins through random
     // names, then locks onto its real assignment one by one at a staggered
-    // random moment, for suspense. Seats left unused just go empty right away.
-    function animateDraw(seatToStudent, seatPool, onDone) {
+    // random moment, for suspense. Seats left unused just go empty right away,
+    // and reserved seats show their name immediately — nothing was drawn for
+    // them, so pretending to spin would be theatre.
+    function animateDraw(seatToStudent, seatPool, pinnedSeats, onDone) {
       const seatEls = new Map();
       gridEl.querySelectorAll(".seat").forEach((cell) => {
         seatEls.set(Number(cell.dataset.seat), cell);
       });
 
-      const spinNames = STUDENTS.length ? STUDENTS : ["?"];
+      const pinnedStudents = new Set([...pinnedSeats].map((seat) => seatToStudent[seat]));
+      const drawnNames = STUDENTS.filter((s) => !pinnedStudents.has(s));
+      const spinNames = drawnNames.length ? drawnNames : ["?"];
       const spinDuration = 1600;
       const minLock = 500;
       const settleBuffer = 300;
@@ -766,6 +905,12 @@
         if (!seatPool.includes(seat)) {
           cell.className = "seat empty";
           cell.innerHTML = `<div class="num">사용 안 함</div>`;
+          return;
+        }
+
+        if (pinnedSeats.has(seat)) {
+          cell.className = "seat pinned";
+          cell.innerHTML = `<div class="num">${seat}</div><div class="name">${seatToStudent[seat]}</div>`;
           return;
         }
 
@@ -835,6 +980,7 @@
             repaintMiniGrid();
             try {
               await updateEntry(entry.id, updated);
+              seatOwners = buildSeatOwners(history);
               hideServerError();
               if (currentEntry && currentEntry.id === entry.id) {
                 refreshMainGrid();
@@ -858,6 +1004,7 @@
           try {
             await deleteEntry(entry.id);
             history = history.filter((e) => e.id !== entry.id);
+            seatOwners = buildSeatOwners(history);
             if (currentEntry && currentEntry.id === entry.id) {
               currentEntry = history.length ? history[history.length - 1] : null;
             }
@@ -896,25 +1043,32 @@
     }
 
     currentEntry = history.length ? history[history.length - 1] : null;
+    seatOwners = buildSeatOwners(history);
     updateExcludeHint();
+    updatePinHint();
     refreshMainGrid();
     renderHistory();
     renderLastDrawn();
 
     drawBtn.addEventListener("click", () => {
       if (drawing) return;
-      const finalUnused = resolveUnusedSeats(manualUnused, needed);
+      const fixed = activePins();
+      const pinnedSeats = new Set(Object.keys(fixed).map(Number));
+      const finalUnused = resolveUnusedSeats(manualUnused, needed, pinnedSeats);
       const seatPool = ALL_SEAT_NUMBERS.filter((s) => !finalUnused.has(s));
       const pairCounts = computePairCounts(history);
-      const seatOwners = buildSeatOwners(history);
-      const rowFiveCounts = buildRowFiveCounts(history);
-      const seatToStudent = generateArrangement(STUDENTS, seatPool, pairCounts, seatOwners, rowFiveCounts);
+      const seatToStudent = generateArrangement(STUDENTS, seatPool, pairCounts, seatOwners, fixed);
+
+      // The no-repeat-seat rule is the top constraint, but it can't be met
+      // forever — say so out loud rather than quietly reseating someone.
+      const repeats = countRepeatedSeats(seatToStudent, seatOwners, pinnedSeats);
+      drawNotice.textContent = repeats
+        ? `⚠ 남은 자리가 부족해 ${repeats}명이 이전에 앉았던 자리에 다시 배정되었습니다.`
+        : "";
+      drawNotice.classList.toggle("show", repeats > 0);
 
       manualUnused.clear();
-      excludeMode = false;
-      excludeBtn.textContent = "🚫 제외 좌석 선택";
-      excludeBtn.classList.remove("primary");
-      excludeHint.classList.remove("show");
+      setMode(null);
       updateExcludeHint();
       hideServerError();
 
@@ -925,7 +1079,7 @@
       editBtn.disabled = true;
       saveBtn.disabled = true;
 
-      animateDraw(seatToStudent, seatPool, () => {
+      animateDraw(seatToStudent, seatPool, pinnedSeats, () => {
         currentEntry = { id: null, ts: Date.now(), seatToStudent };
         drawing = false;
         drawBtn.disabled = false;
@@ -942,6 +1096,7 @@
         const saved = await saveEntry({ ts: currentEntry.ts, seatToStudent: currentEntry.seatToStudent });
         currentEntry = saved;
         history.push(saved);
+        seatOwners = buildSeatOwners(history);
         refreshMainGrid();
         renderHistory();
         renderLastDrawn();
@@ -952,31 +1107,14 @@
       }
     });
 
-    editBtn.addEventListener("click", () => {
-      mainEditMode = !mainEditMode;
-      if (mainEditMode) {
-        excludeMode = false;
-        excludeBtn.textContent = "🚫 제외 좌석 선택";
-        excludeBtn.classList.remove("primary");
-        excludeHint.classList.remove("show");
-      }
-      editBtn.textContent = mainEditMode ? "편집 종료" : "✏️ 편집";
-      editBtn.classList.toggle("primary", mainEditMode);
-      editHint.classList.toggle("show", mainEditMode);
-      refreshMainGrid();
-    });
+    editBtn.addEventListener("click", () => setMode(activeMode === "edit" ? null : "edit"));
+    excludeBtn.addEventListener("click", () => setMode(activeMode === "exclude" ? null : "exclude"));
+    pinBtn.addEventListener("click", () => setMode(activeMode === "pin" ? null : "pin"));
 
-    excludeBtn.addEventListener("click", () => {
-      excludeMode = !excludeMode;
-      if (excludeMode) {
-        mainEditMode = false;
-        editBtn.textContent = "✏️ 편집";
-        editBtn.classList.remove("primary");
-        editHint.classList.remove("show");
-      }
-      excludeBtn.textContent = excludeMode ? "선택 종료" : "🚫 제외 좌석 선택";
-      excludeBtn.classList.toggle("primary", excludeMode);
-      excludeHint.classList.toggle("show", excludeMode);
+    pinClearBtn.addEventListener("click", () => {
+      pins.clear();
+      updatePinHint();
+      updateExcludeHint();
       refreshMainGrid();
     });
 
