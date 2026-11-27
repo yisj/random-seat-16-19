@@ -9,7 +9,13 @@ const PORT = process.env.PORT || 3000;
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
 const DB_PATH = path.join(DATA_DIR, 'seating.db');
-const HTML_PATH = path.join(ROOT, 'index.html');
+
+// Static files served as-is, by URL path.
+const STATIC_FILES = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/rps': ['rps.html', 'text/html; charset=utf-8'],
+  '/layout.js': ['layout.js', 'text/javascript; charset=utf-8'],
+};
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -19,6 +25,10 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
     seat_to_student TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
   )
 `);
 
@@ -62,14 +72,27 @@ function listArrangements() {
   }));
 }
 
+// Teams are stored as a JSON array of name arrays, e.g. [["A","B"],["C","D","E"]].
+function getTeams() {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'teams'").get();
+  return row ? JSON.parse(row.value) : [];
+}
+
+function isTeamList(value) {
+  return Array.isArray(value) && value.every(
+    (team) => Array.isArray(team) && team.every((name) => typeof name === 'string')
+  );
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
 
-    if (req.method === 'GET' && url.pathname === '/') {
-      const html = fs.readFileSync(HTML_PATH);
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(html);
+    const staticFile = STATIC_FILES[url.pathname];
+    if (req.method === 'GET' && staticFile) {
+      const [file, contentType] = staticFile;
+      res.writeHead(200, { 'Content-Type': contentType });
+      res.end(fs.readFileSync(path.join(ROOT, file)));
       return;
     }
 
@@ -93,6 +116,25 @@ const server = http.createServer(async (req, res) => {
           ts: body.ts,
           seatToStudent: body.seatToStudent,
         });
+        return;
+      }
+    }
+
+    if (url.pathname === '/api/teams') {
+      if (req.method === 'GET') {
+        sendJson(res, 200, getTeams());
+        return;
+      }
+
+      if (req.method === 'PUT') {
+        const body = await readJsonBody(req);
+        if (!body || !isTeamList(body.teams)) {
+          sendJson(res, 400, { error: 'invalid payload' });
+          return;
+        }
+        db.prepare("INSERT INTO settings (key, value) VALUES ('teams', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+          .run(JSON.stringify(body.teams));
+        sendJson(res, 200, getTeams());
         return;
       }
     }

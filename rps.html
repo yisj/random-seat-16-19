@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>가위바위보 자리 정하기</title>
+<style>
+  :root {
+    --bg: #f5f6f8;
+    --card: #ffffff;
+    --ink: #1f2430;
+    --sub: #6b7280;
+    --line: #e2e5ea;
+    --accent: #4f6df5;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(79, 109, 245, 0.10);
+    --empty-ink: #b2b8c2;
+    --warn: #e0554f;
+    --trio: #b8791b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181d;
+      --card: #21242c;
+      --ink: #eef0f4;
+      --sub: #9aa1ad;
+      --line: #333844;
+      --accent: #6f8bff;
+      --accent-ink: #0e1016;
+      --accent-soft: rgba(111, 139, 255, 0.14);
+      --empty-ink: #565c68;
+      --warn: #ec6f69;
+      --trio: #e0a44f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    padding: 24px 16px 60px;
+  }
+  a { color: var(--accent); }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 1.4rem; margin: 0 0 4px; }
+  .meta { color: var(--sub); font-size: 0.85rem; margin-bottom: 16px; line-height: 1.5; }
+
+  button, select {
+    font: inherit;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink);
+  }
+  button { cursor: pointer; padding: 8px 14px; }
+  button.ghost { background: transparent; color: var(--sub); font-size: 0.85rem; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  select { padding: 6px 8px; min-width: 0; }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 16px 20px;
+    margin-bottom: 16px;
+  }
+  .settings { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .settings .grow { flex: 1; }
+
+  .status { font-size: 0.85rem; color: var(--sub); margin-bottom: 12px; line-height: 1.5; }
+  .status strong { color: var(--accent); }
+  .done { font-weight: 600; color: var(--accent); }
+
+  .order { display: flex; flex-wrap: wrap; gap: 6px; }
+  .order-title { font-size: 0.85rem; font-weight: 600; margin-bottom: 8px; }
+  .order-empty { font-size: 0.8rem; color: var(--sub); }
+  .chip {
+    font-size: 0.8rem;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 4px 10px;
+    background: var(--bg);
+  }
+  .chip b { color: var(--accent); margin-right: 4px; }
+  .chip.trio { border-color: var(--trio); }
+
+  .room {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 20px;
+    margin-bottom: 16px;
+  }
+  .room-header {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.8rem;
+    color: var(--sub);
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+    border-bottom: 1px dashed var(--line);
+  }
+  .room-header span.screen { flex: 1; text-align: center; }
+  .grid { position: relative; display: flex; flex-direction: column; gap: 8px; }
+  .row { display: grid; grid-template-columns: repeat(3, 1fr) 18px repeat(3, 1fr); gap: 8px; }
+  .seat {
+    position: relative;
+    border-radius: 10px;
+    padding: 8px 4px;
+    text-align: center;
+    min-height: 52px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    background: var(--bg);
+    border: 1px solid var(--line);
+  }
+  .seat .num { font-size: 0.65rem; color: var(--sub); }
+  .seat .name { font-size: 0.95rem; font-weight: 600; margin-top: 2px; }
+  .seat.empty {
+    background: transparent;
+    border: 1px dashed var(--line);
+    color: var(--empty-ink);
+  }
+  .seat.empty .num { color: var(--empty-ink); font-size: 0.7rem; }
+  .seat.blocked {
+    background: repeating-linear-gradient(135deg, transparent 0 6px, var(--line) 6px 12px);
+  }
+  .seat.trio .name { color: var(--trio); }
+  .team-outline {
+    position: absolute;
+    border: 2px solid var(--accent);
+    border-radius: 13px;
+    pointer-events: none;
+  }
+  .seat.clickable { cursor: pointer; }
+  .seat.clickable:hover { border-color: var(--accent); }
+  .seat.open { border: 1px dashed var(--accent); background: var(--accent-soft); }
+  .seat.open .num { color: var(--accent); }
+  select.seat-select {
+    font-size: 0.75rem;
+    width: 100%;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    padding: 2px;
+    margin-top: 2px;
+  }
+
+  @media (max-width: 520px) {
+    .room { padding: 12px; }
+    .row { gap: 4px; grid-template-columns: repeat(3, 1fr) 8px repeat(3, 1fr); }
+    .seat .name { font-size: 0.8rem; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>가위바위보 자리 정하기</h1>
+  <div class="meta">
+    가위바위보에서 이긴 팀부터 차례로, 앉고 싶은 자리를 클릭하고 목록에서 팀을 고르세요.
+    2명 팀은 양옆 두 자리(1·2 / 5·6열), 3명 팀은 클릭한 쪽 3자리 묶음 전체에 앉고,
+    가운데 자리(3·4열)를 클릭하면 2명 팀이 복도를 사이에 두고 앉습니다.
+    지금 고를 수 있는 자리만 파란 점선으로 표시됩니다.
+    <br><a href="/">← 랜덤 자리 배치로 돌아가기</a>
+  </div>
+
+  <div class="card settings">
+    <label for="trioSelect" id="trioLabel">3명 팀</label>
+    <select id="trioSelect"></select>
+    <span class="grow"></span>
+    <button class="ghost" id="undoBtn">↩ 한 단계 취소</button>
+    <button class="ghost" id="resetBtn">처음부터</button>
+  </div>
+
+  <div class="status" id="status"></div>
+
+  <div class="room">
+    <div class="room-header">
+      <span>🚪 문</span>
+      <span class="screen">🖥️ 스크린</span>
+      <span></span>
+    </div>
+    <div class="grid" id="grid"></div>
+  </div>
+
+  <div class="card">
+    <div class="order-title">고른 순서</div>
+    <div class="order" id="order"></div>
+  </div>
+</div>
+
+<script src="/layout.js"></script>
+<script>
+  // Teams are numbered 1..N. When teams have been saved on the main page they
+  // are used as-is (names shown, trio fixed by team size); until then they're
+  // just 1팀 ~ 12팀 — 24 students make twelve pairs — and a trio, if any, is
+  // picked by hand. `trio` is 0 when there is no 3-person team.
+  const DEFAULT_TEAM_COUNT = 12;
+  let TEAM_MEMBERS = null; // team number - 1 -> names, when teams are saved
+  let TEAM_COUNT = DEFAULT_TEAM_COUNT;
+  let TEAMS = [];
+  let STORAGE_KEY = "rps-picks-v1";
+  // Each layout is one complete way to seat every team; keep them as key sets
+  // so "can these picks still all fit?" is just "is there a layout holding
+  // every picked slot?". Any such layout can seat the remaining teams, since
+  // every layout has exactly one slot per team.
+  let LAYOUT_KEYS = [];
+
+  function setupTeams(saved) {
+    const usable = Array.isArray(saved) && saved.length > 0 &&
+      saved.every((t) => t.length === 2 || t.length === 3) &&
+      saved.filter((t) => t.length === 3).length <= 1;
+    TEAM_MEMBERS = usable ? saved : null;
+    TEAM_COUNT = usable ? saved.length : DEFAULT_TEAM_COUNT;
+    TEAMS = Array.from({ length: TEAM_COUNT }, (_, i) => i + 1);
+    if (usable) {
+      trio = saved.findIndex((t) => t.length === 3) + 1;
+      STORAGE_KEY = "rps-picks-names-v1:" + saved.map((t) => t.join(",")).join("/");
+    }
+    computeLayouts();
+  }
+
+  function computeLayouts() {
+    const trios = trio ? 1 : 0;
+    LAYOUT_KEYS = enumerateLayouts(trios, TEAM_COUNT - trios, true).map((layout) => new Set(layout.map((slot) => slot.key)));
+  }
+
+  function teamName(team) {
+    return TEAM_MEMBERS ? TEAM_MEMBERS[team - 1].join("·") : team + "팀";
+  }
+
+  // What a desk shows: the member sitting there once names are known, else
+  // the team number.
+  function seatLabel(team, slot, seat) {
+    return TEAM_MEMBERS ? TEAM_MEMBERS[team - 1][slot.seats.indexOf(seat)] : teamName(team);
+  }
+
+  function stillFits(slotKeys) {
+    return LAYOUT_KEYS.some((keys) => slotKeys.every((k) => keys.has(k)));
+  }
+
+  function seatPosition(seat) {
+    const row = GRID_LAYOUT.findIndex((r) => r.includes(seat));
+    return { row, col: GRID_LAYOUT[row].indexOf(seat) };
+  }
+
+  // The clicked desk plus the team pins down the slot: the trio takes that
+  // side's whole block; a pair takes the outer two desks (cols 0-1 / 4-5), or
+  // the two desks across the aisle when a middle desk (col 2 / 3) is clicked.
+  function slotFor(seat, team, trio) {
+    const { row, col } = seatPosition(seat);
+    if (team === trio) return tripleSlot(row, col < 3 ? 0 : 1);
+    if (col === 2 || col === 3) return aisleSlot(row);
+    return outerSlot(row, col < 3 ? 0 : 1);
+  }
+
+  // Whether `slot` can be taken right after `earlier` picks.
+  function canTake(slot, earlier) {
+    const taken = earlier.map((p) => p.slotKey);
+    return !taken.includes(slot.key) && stillFits([...taken, slot.key]);
+  }
+
+  // picks: [{ team, slotKey, seat }] in winning order. `seat` is the desk that
+  // was clicked, kept so a pick can be replayed when the trio changes.
+  let trio = 0;
+  let picks = [];
+
+  function slotOfPick(pick) {
+    return slotFor(pick.seat, pick.team, trio);
+  }
+
+  // Replays picks in order and cuts the list at the first one that no longer
+  // works (after an earlier pick was removed or the trio changed), so every
+  // pick shown is one that was actually possible at its turn.
+  function revalidate(list) {
+    const kept = [];
+    for (const pick of list) {
+      if (!TEAMS.includes(pick.team) || !ALL_SEAT_NUMBERS.includes(pick.seat)) break;
+      if (kept.some((p) => p.team === pick.team)) break;
+      const slot = slotFor(pick.seat, pick.team, trio);
+      if (!canTake(slot, kept)) break;
+      kept.push({ team: pick.team, seat: pick.seat, slotKey: slot.key });
+    }
+    return kept;
+  }
+
+  function load() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+      if (saved && (saved.trio === 0 || TEAMS.includes(saved.trio)) && Array.isArray(saved.picks)) {
+        if (!TEAM_MEMBERS) {
+          trio = saved.trio;
+          computeLayouts();
+        }
+        picks = revalidate(saved.picks);
+      }
+    } catch (e) { /* storage unavailable — start fresh */ }
+  }
+
+  function persist() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ trio, picks }));
+    } catch (e) { /* storage unavailable — fine, state just won't survive a reload */ }
+  }
+
+  function update(list) {
+    picks = revalidate(list);
+    persist();
+    render();
+  }
+
+  // Teams that could sit at `seat` as the next pick.
+  function teamsForSeat(seat) {
+    const placed = new Set(picks.map((p) => p.team));
+    return TEAMS.filter((t) => !placed.has(t) && canTake(slotFor(seat, t, trio), picks));
+  }
+
+  // Desk -> { team, slot } for every pick made so far.
+  function seatTeams() {
+    const map = {};
+    for (const pick of picks) {
+      const slot = slotOfPick(pick);
+      for (const seat of slot.seats) map[seat] = { team: pick.team, slot };
+    }
+    return map;
+  }
+
+  // Draws one outline around each placed team's desks (across the aisle,
+  // too), sitting in the gap between desks so neighbours don't overlap.
+  function renderOutlines(gridEl) {
+    gridEl.querySelectorAll(".team-outline").forEach((el) => el.remove());
+    const cells = new Map();
+    gridEl.querySelectorAll(".seat").forEach((cell) => cells.set(Number(cell.dataset.seat), cell));
+    const pad = 3;
+    for (const pick of picks) {
+      const members = slotOfPick(pick).seats.map((seat) => cells.get(seat));
+      const left = Math.min(...members.map((c) => c.offsetLeft));
+      const top = Math.min(...members.map((c) => c.offsetTop));
+      const right = Math.max(...members.map((c) => c.offsetLeft + c.offsetWidth));
+      const bottom = Math.max(...members.map((c) => c.offsetTop + c.offsetHeight));
+      const outline = document.createElement("div");
+      outline.className = "team-outline";
+      outline.style.left = left - pad + "px";
+      outline.style.top = top - pad + "px";
+      outline.style.width = right - left + pad * 2 + "px";
+      outline.style.height = bottom - top + pad * 2 + "px";
+      gridEl.appendChild(outline);
+    }
+  }
+
+  // Swaps a desk for a dropdown of teams. Commits once, on change or blur.
+  function openTeamPicker(cell, seat, options, current, noneLabel, onCommit) {
+    const select = document.createElement("select");
+    select.className = "seat-select";
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = noneLabel;
+    select.appendChild(none);
+    for (const t of options) {
+      const opt = document.createElement("option");
+      opt.value = t;
+      opt.textContent = teamName(t) + (t === trio ? " (3명)" : "");
+      select.appendChild(opt);
+    }
+    select.value = current == null ? "" : String(current);
+
+    cell.innerHTML = `<div class="num">${seat}</div>`;
+    cell.appendChild(select);
+    select.focus();
+
+    let committed = false;
+    function commit() {
+      if (committed) return;
+      committed = true;
+      onCommit(select.value === "" ? null : Number(select.value));
+    }
+    select.addEventListener("click", (e) => e.stopPropagation());
+    select.addEventListener("change", commit);
+    select.addEventListener("blur", commit);
+  }
+
+  function renderGrid() {
+    const occupied = seatTeams();
+    const allDone = picks.length === TEAM_COUNT;
+    const gridEl = document.getElementById("grid");
+    renderSeatRows(gridEl, (seat) => (occupied[seat] ? seatLabel(occupied[seat].team, occupied[seat].slot, seat) : null),
+      allDone ? "사용 안 함" : "");
+
+    gridEl.querySelectorAll(".seat").forEach((cell) => {
+      const seat = Number(cell.dataset.seat);
+      const team = occupied[seat] && occupied[seat].team;
+
+      if (team != null) {
+        // An occupied desk: reopen it to swap in another team or clear it.
+        // Clearing drops that pick and any later one it made impossible.
+        if (team === trio) cell.classList.add("trio");
+        cell.classList.add("clickable");
+        cell.addEventListener("click", () => {
+          if (cell.querySelector("select")) return;
+          const idx = picks.findIndex((p) => p.team === team);
+          const before = picks.slice(0, idx);
+          const placedElsewhere = new Set(picks.filter((p) => p.team !== team).map((p) => p.team));
+          const options = TEAMS.filter((t) =>
+            t === team || (!placedElsewhere.has(t) && canTake(slotFor(picks[idx].seat, t, trio), before)));
+          openTeamPicker(cell, seat, options, team, "비우기", (chosen) => {
+            const next = [...picks];
+            if (chosen == null) next.splice(idx, 1);
+            else next[idx] = { team: chosen, seat: picks[idx].seat };
+            update(next);
+          });
+        });
+        return;
+      }
+
+      const options = teamsForSeat(seat);
+      if (!options.length) return;
+      cell.classList.add("open", "clickable");
+      cell.querySelector(".num").textContent = seat;
+      cell.addEventListener("click", () => {
+        if (cell.querySelector("select")) return;
+        openTeamPicker(cell, seat, options, null, "팀 선택", (chosen) => {
+          if (chosen == null) return render();
+          update([...picks, { team: chosen, seat }]);
+        });
+      });
+    });
+    renderOutlines(gridEl);
+  }
+
+  function renderStatus() {
+    const el = document.getElementById("status");
+    if (picks.length === TEAM_COUNT) {
+      el.innerHTML = '<span class="done">모든 팀의 자리가 정해졌습니다 🎉</span>';
+      return;
+    }
+    const trioPlaced = picks.some((p) => p.team === trio);
+    el.innerHTML = `<strong>${picks.length + 1}등</strong> 차례입니다 (${picks.length}/${TEAM_COUNT}팀 결정). ` + (!trio ? "" : trioPlaced
+      ? "3명 팀 자리가 정해져서, 그 줄의 가운데 자리에는 복도를 낀 팀이 앉을 수 없습니다."
+      : "3명 팀이 아직 자리를 정하지 않아서, 3명 팀이 앉을 곳은 남겨 두어야 합니다.");
+  }
+
+  function renderOrder() {
+    const el = document.getElementById("order");
+    el.innerHTML = "";
+    if (!picks.length) {
+      el.innerHTML = '<span class="order-empty">아직 고른 팀이 없습니다.</span>';
+    }
+    picks.forEach((pick, i) => {
+      const chip = document.createElement("span");
+      chip.className = "chip" + (pick.team === trio ? " trio" : "");
+      chip.innerHTML = `<b>${i + 1}등</b>${teamName(pick.team)} · ${slotLabel(slotOfPick(pick))}`;
+      el.appendChild(chip);
+    });
+    document.getElementById("undoBtn").disabled = picks.length === 0;
+    document.getElementById("resetBtn").disabled = picks.length === 0;
+  }
+
+  function render() {
+    document.getElementById("trioSelect").value = String(trio);
+    renderStatus();
+    renderGrid();
+    renderOrder();
+  }
+
+  const trioSelect = document.getElementById("trioSelect");
+  trioSelect.addEventListener("change", () => {
+    if (picks.length && !confirm("3명 팀을 바꾸면 지금까지 고른 자리 중 맞지 않는 것은 지워집니다. 바꿀까요?")) {
+      trioSelect.value = String(trio);
+      return;
+    }
+    trio = Number(trioSelect.value);
+    computeLayouts();
+    update(picks);
+  });
+
+  document.getElementById("undoBtn").addEventListener("click", () => update(picks.slice(0, -1)));
+
+  document.getElementById("resetBtn").addEventListener("click", () => {
+    if (!confirm("고른 순서와 자리를 모두 지울까요?")) return;
+    update([]);
+  });
+
+  window.addEventListener("resize", () => renderOutlines(document.getElementById("grid")));
+
+  async function init() {
+    let saved = null;
+    try {
+      const res = await fetch("/api/teams");
+      if (res.ok) saved = await res.json();
+    } catch (e) { /* no server teams — fall back to numbered teams */ }
+    setupTeams(saved);
+
+    // With named teams the trio is whoever has three members, so there's
+    // nothing to pick.
+    document.getElementById("trioLabel").style.display = TEAM_MEMBERS ? "none" : "";
+    trioSelect.style.display = TEAM_MEMBERS ? "none" : "";
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "0";
+    noneOpt.textContent = "없음";
+    trioSelect.appendChild(noneOpt);
+    for (const t of TEAMS) {
+      const opt = document.createElement("option");
+      opt.value = t;
+      opt.textContent = teamName(t);
+      trioSelect.appendChild(opt);
+    }
+
+    load();
+    render();
+  }
+
+  init();
+</script>
+</body>
+</html>
